@@ -1,0 +1,16 @@
+# Local config and secrets
+.env
+
+# Collected data
+data/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Scratch / debugging files
+probe*.py
+test_flaresolverr.py
+*.html
+fulltext_direct.txt

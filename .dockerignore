@@ -1,0 +1,9 @@
+data/
+.venv/
+__pycache__/
+*.html
+*.txt
+!requirements.txt
+probe*.py
+test_*.py
+.env

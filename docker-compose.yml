@@ -1,0 +1,28 @@
+services:
+  letterboxd-collector:
+    build: .
+    image: letterboxd-collector:latest
+    container_name: letterboxd-collector
+    restart: unless-stopped
+    # All settings live in .env (copy .env.example and edit).
+    env_file: .env
+    # Files in ./data are owned by this user (match your host user).
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - ./data:/data
+    ports:
+      - "${API_HOST_PORT:-8098}:8098"
+    # Lets the container reach services published on the Docker host
+    # (e.g. Jellyfin on :8096, FlareSolverr on :8191) as host.docker.internal.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Hard resource caps. Normal use is ~50-70 MB RAM and near-zero CPU.
+    cpus: "${CPU_LIMIT:-0.5}"
+    mem_limit: "${MEM_LIMIT:-256m}"
+    memswap_limit: "${MEM_LIMIT:-256m}"   # no swap on top of the RAM cap
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
