@@ -335,3 +335,9 @@ The `LBXD_*` variables from `.env.example` apply here too. In addition,
 direct requests only. `LBXD_PROXY_TEMPLATE`, `LBXD_JINA_API_KEY` and
 `LBXD_USER_AGENT` tune the fallback proxy and the request headers.
 
+
+---
+
+## License
+
+[MIT](LICENSE). This project is not affiliated with Letterboxd or Jellyfin.
