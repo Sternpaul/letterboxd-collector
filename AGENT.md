@@ -12,6 +12,9 @@ library, and serves them read-only. Jellyfin is only read, never written.
   views/schema (`init_schema`, `create_views`). This is the Docker entrypoint.
 - `api.py`: read-only JSON API (stdlib `http.server`), started by `service.py`.
 - `.env.example`: every setting with its default.
+- `.github/workflows/image.yaml`: builds and pushes the multi-arch image
+  `ghcr.io/<owner>/letterboxd-collector` (`:latest` + `:<sha>`) on pushes to
+  `main` that touch the code or Dockerfile; also runnable manually.
 - Data: `data/letterboxd.db`, `data/exports/{movies,reviews}.csv`.
 
 ## Contracts (don't break)

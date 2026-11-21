@@ -24,15 +24,27 @@ recommended) a [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr)
 instance. Letterboxd's review pages are behind Cloudflare, and without
 FlareSolverr you will mostly get ratings only.
 
+A prebuilt image for amd64 and arm64 is published as
+`ghcr.io/sternpaul/letterboxd-collector`, so you only need two files, not the
+whole repository:
+
 ```bash
-git clone https://github.com/Sternpaul/letterboxd-collector.git
-cd letterboxd-collector
-cp .env.example .env
+mkdir letterboxd-collector && cd letterboxd-collector
+curl -fsSLO https://raw.githubusercontent.com/Sternpaul/letterboxd-collector/main/docker-compose.yml
+curl -fsSL -o .env https://raw.githubusercontent.com/Sternpaul/letterboxd-collector/main/.env.example
 # edit .env: at least JELLYFIN_API_KEY (Jellyfin Dashboard -> API Keys),
 # and JELLYFIN_URL / LBXD_FLARESOLVERR_URL if they are not on this Docker host
-docker compose up -d --build
+docker compose up -d
 docker logs -f letterboxd-collector
 ```
+
+**Updating:** `docker compose pull && docker compose up -d`. Your data in
+`./data` and your `.env` are kept. `:latest` is the newest build of `main`;
+to pin a specific build, use the `:<commit sha>` tag instead.
+
+**Building it yourself:** clone the repository and run
+`docker build -t ghcr.io/sternpaul/letterboxd-collector:latest .` before
+`docker compose up -d`.
 
 The defaults expect Jellyfin on port 8096 and FlareSolverr on port 8191 of the
 same Docker host (reached as `host.docker.internal`). Point `JELLYFIN_URL` and

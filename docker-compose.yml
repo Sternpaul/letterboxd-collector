@@ -1,7 +1,8 @@
 services:
   letterboxd-collector:
-    build: .
-    image: letterboxd-collector:latest
+    # Prebuilt multi-arch image (amd64, arm64), published from this repo.
+    # To build it yourself instead: docker build -t ghcr.io/sternpaul/letterboxd-collector:latest .
+    image: ghcr.io/sternpaul/letterboxd-collector:latest
     container_name: letterboxd-collector
     restart: unless-stopped
     # All settings live in .env (copy .env.example and edit).
