@@ -14,3 +14,4 @@ probe*.py
 test_flaresolverr.py
 *.html
 fulltext_direct.txt
+*.swp

@@ -2,17 +2,24 @@
 """Jellyfin -> Letterboxd collection service.
 
 Reads the movie library from Jellyfin (read-only), then collects Letterboxd
-ratings and reviews for it using collector.py. Runs once a week by default:
+ratings and reviews for it using collector.py. Two schedules:
 
+Weekly check (SCHEDULE_DAY / SCHEDULE_TIME):
   * movies new to the library get the full treatment (score, histogram, reviews);
   * known movies get their score refreshed every RATINGS_REFRESH_DAYS and their
     reviews every REVIEWS_REFRESH_DAYS;
   * movies that failed last time are retried on the next run;
   * movies removed from Jellyfin are kept in the store but flagged.
 
+Review extension (every EXTEND_EVERY_HOURS, default 6): a batch of
+EXTEND_PAGES_PER_RUN more most-liked review pages, until every movie has
+REVIEW_PAGES_MAX pages. EXTEND_EVERY_HOURS=0 runs it at the end of the weekly
+check instead. Both share one lock, so they never run at the same time.
+
 Commands:
   service.py daemon     run on schedule forever (container default)
-  service.py run-once   sync + collect now, then exit
+  service.py run-once   weekly check now (sync + collect), then exit
+  service.py extend     one review extension batch now, then exit
   service.py sync       only refresh the Jellyfin movie list
   service.py status     print library / collection progress
   service.py export     rewrite exports/movies.csv + exports/reviews.csv now
@@ -77,6 +84,7 @@ class Config:
     pages: int
     review_pages_max: int
     extend_pages_per_run: int
+    extend_every_hours: float   # 0 = extend only at the end of the weekly run
     max_reviews: int
     sort: str
     histogram: bool
@@ -101,7 +109,8 @@ class Config:
             max_films_per_run=env_int("MAX_FILMS_PER_RUN", 0),
             pages=env_int("REVIEW_PAGES", 1),
             review_pages_max=env_int("REVIEW_PAGES_MAX", 5),
-            extend_pages_per_run=env_int("EXTEND_PAGES_PER_RUN", 500),
+            extend_pages_per_run=env_int("EXTEND_PAGES_PER_RUN", 100),
+            extend_every_hours=max(0.0, float(env("EXTEND_EVERY_HOURS", "6") or 0)),
             max_reviews=env_int("MAX_REVIEWS", 30),
             sort=env("REVIEW_SORT", "activity"),
             histogram=env_bool("HISTOGRAM", True),
@@ -144,6 +153,12 @@ def init_schema(store: lb.Store) -> None:
             library_size INTEGER, new_movies INTEGER,
             processed INTEGER, ok INTEGER, failed INTEGER, reviews_new INTEGER,
             note TEXT
+        );
+        CREATE TABLE IF NOT EXISTS extend_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT, finished_at TEXT,
+            planned INTEGER, pages INTEGER, reviews_new INTEGER,
+            stopped_early INTEGER DEFAULT 0
         );
         """
     )
@@ -455,8 +470,11 @@ def run_once(cfg: Config) -> None:
                 failed += not res.ok
                 reviews_new += res.reviews_new
 
-            extended, ext_new = extend_reviews(cfg, store, fetcher)
-            reviews_new += ext_new
+            extended = 0
+            if cfg.extend_every_hours <= 0:
+                # No separate extension schedule: extend at the end of the weekly run.
+                extended, ext_new, _, _ = extend_reviews(cfg, store, fetcher)
+                reviews_new += ext_new
         finally:
             # One Chromium is kept open for the whole run; close it afterwards so
             # nothing sits in memory until next week (also on crash/stop).
@@ -474,14 +492,16 @@ def run_once(cfg: Config) -> None:
         export_csv(cfg, store)
 
 
-def extend_reviews(cfg: Config, store: lb.Store, fetcher: lb.Fetcher) -> tuple[int, int]:
-    """Fetch one more popular-review page for up to EXTEND_PAGES_PER_RUN films.
+def extend_reviews(cfg: Config, store: lb.Store,
+                   fetcher: lb.Fetcher) -> tuple[int, int, int, bool]:
+    """Fetch one more most-liked review page for up to EXTEND_PAGES_PER_RUN films.
 
-    Films with the fewest pages go first, so coverage grows evenly over the
-    weeks until every film has REVIEW_PAGES_MAX pages (12 reviews each).
+    Films with the fewest pages go first, so coverage grows evenly until every
+    film has REVIEW_PAGES_MAX pages (12 reviews each).
+    Returns (pages_done, new_reviews, pages_planned, stopped_early).
     """
     if cfg.extend_pages_per_run <= 0:
-        return 0, 0
+        return 0, 0, 0, False
     rows = store.db.execute(
         """SELECT film_slug, MAX(COALESCE(review_pages,0)) AS pages, MIN(title) AS title
            FROM library
@@ -493,10 +513,11 @@ def extend_reviews(cfg: Config, store: lb.Store, fetcher: lb.Fetcher) -> tuple[i
         (cfg.review_pages_max - 1, cfg.extend_pages_per_run),
     ).fetchall()
     if not rows:
-        return 0, 0
+        return 0, 0, 0, False
     log(f"Extending reviews: {len(rows)} films get one more page "
         f"(max {cfg.review_pages_max} pages = {cfg.review_pages_max * 12} reviews)")
     done = new_total = fails = 0
+    stopped = False
     for index, r in enumerate(rows, 1):
         page = r["pages"] + 1
         log(f"[extend {index}/{len(rows)}] {r['title']} page {page}")
@@ -507,7 +528,8 @@ def extend_reviews(cfg: Config, store: lb.Store, fetcher: lb.Fetcher) -> tuple[i
             fails += 1
             log(f"    extend failed: {exc}")
             if fails >= 5:
-                log("    5 failures in a row; stopping extension until next run")
+                log("    5 failures in a row; stopping until the next extension batch")
+                stopped = True
                 break
             continue
         # A short page means Letterboxd has no more reviews for this film.
@@ -517,7 +539,54 @@ def extend_reviews(cfg: Config, store: lb.Store, fetcher: lb.Fetcher) -> tuple[i
         store.db.commit()
         done += 1
         new_total += new
-    return done, new_total
+    return done, new_total, len(rows), stopped
+
+
+def extend_once(cfg: Config) -> None:
+    """One extension batch on its own (EXTEND_EVERY_HOURS schedule or `extend`)."""
+    with run_lock(cfg.data_dir):
+        store = lb.Store(cfg.data_dir)
+        init_schema(store)
+        cur = store.db.execute("INSERT INTO extend_runs (started_at) VALUES (?)",
+                               (iso(now_utc()),))
+        run_id = cur.lastrowid
+        store.db.commit()
+        fetcher = lb.Fetcher(delay=cfg.delay)
+        try:
+            done, new, planned, stopped = extend_reviews(cfg, store, fetcher)
+        finally:
+            fetcher.close_flaresolverr_session()
+        store.db.execute(
+            """UPDATE extend_runs SET finished_at=?, planned=?, pages=?, reviews_new=?,
+                   stopped_early=? WHERE id=?""",
+            (iso(now_utc()), planned, done, new, int(stopped), run_id),
+        )
+        store.db.commit()
+        if planned:
+            log(f"Extension done: {done}/{planned} pages, {new} new reviews"
+                + ("; stopped early (blocked), next batch retries" if stopped else ""))
+            if done:
+                export_csv(cfg, store)
+        else:
+            log("Extension: every movie already has all its review pages")
+
+
+def last_extend_finished(cfg: Config) -> datetime | None:
+    store = lb.Store(cfg.data_dir)
+    init_schema(store)
+    row = store.db.execute("SELECT MAX(finished_at) FROM extend_runs").fetchone()
+    store.db.close()
+    return datetime.fromisoformat(row[0]) if row and row[0] else None
+
+
+def next_extend_at(cfg: Config) -> datetime | None:
+    """When the next extension batch is due; None if it only runs weekly."""
+    if cfg.extend_every_hours <= 0 or cfg.extend_pages_per_run <= 0:
+        return None
+    last = last_extend_finished(cfg)
+    if last is None:
+        return now_utc()
+    return last + timedelta(hours=cfg.extend_every_hours)
 
 
 def last_finished_run(cfg: Config) -> datetime | None:
@@ -540,19 +609,42 @@ def next_run_after(cfg: Config, ref: datetime) -> datetime:
     return candidate
 
 
+def fmt_local(cfg: Config, dt: datetime) -> str:
+    return dt.astimezone(cfg.tz).strftime("%a %Y-%m-%d %H:%M %Z")
+
+
 def daemon(cfg: Config) -> None:
-    log(f"Service started; weekly on {['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][cfg.schedule_day]} "
-        f"{cfg.schedule_time} {cfg.tz.key}")
+    day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][cfg.schedule_day]
+    extend = (f"review extension every {cfg.extend_every_hours:g} h "
+              f"({cfg.extend_pages_per_run} pages per batch)"
+              if next_extend_at(cfg) is not None else "review extension with the weekly run")
+    log(f"Service started; weekly check on {day} {cfg.schedule_time} {cfg.tz.key}; {extend}")
     last = last_finished_run(cfg)
     if cfg.run_on_start and (last is None or last < now_utc() - timedelta(days=7)):
         log("No completed run in the last 7 days -> running now")
         safe_run(cfg)
+    # After an extension attempt, wait at least this long before the next one,
+    # so a skipped or failing batch can't retry in a tight loop.
+    ext_not_before = now_utc()
     while True:
-        nxt = next_run_after(cfg, now_utc())
-        log(f"Next run: {nxt.strftime('%a %Y-%m-%d %H:%M %Z')}")
-        while (remaining := (nxt - now_utc()).total_seconds()) > 0:
+        now = now_utc()
+        next_main = next_run_after(cfg, now)
+        next_ext = next_extend_at(cfg)
+        if next_ext is not None:
+            next_ext = max(next_ext, ext_not_before)
+        if next_ext is not None and next_ext < next_main:
+            target, job = next_ext, "extend"
+        else:
+            target, job = next_main, "main"
+        log(f"Next weekly check: {fmt_local(cfg, next_main)}"
+            + (f"; next review extension: {fmt_local(cfg, next_ext)}" if next_ext else ""))
+        while (remaining := (target - now_utc()).total_seconds()) > 0:
             time.sleep(min(remaining, 3600))
-        safe_run(cfg)
+        if job == "main":
+            safe_run(cfg)
+        else:
+            safe_extend(cfg)
+            ext_not_before = now_utc() + timedelta(minutes=10)
 
 
 def safe_run(cfg: Config) -> None:
@@ -562,6 +654,15 @@ def safe_run(cfg: Config) -> None:
         log(f"Run skipped: {exc}")
     except Exception as exc:  # keep the daemon alive; next week retries
         log(f"Run FAILED: {exc!r}")
+
+
+def safe_extend(cfg: Config) -> None:
+    try:
+        extend_once(cfg)
+    except SystemExit as exc:
+        log(f"Extension skipped: {exc}")
+    except Exception as exc:  # keep the daemon alive; the next batch retries
+        log(f"Extension FAILED: {exc!r}")
 
 
 def status(cfg: Config) -> None:
@@ -590,6 +691,14 @@ def status(cfg: Config) -> None:
         print(f"  #{r['id']} {r['started_at']} -> {r['finished_at'] or 'running/aborted'} "
               f"processed={r['processed']} ok={r['ok']} failed={r['failed']} "
               f"new_reviews={r['reviews_new']}")
+    print("\nRecent review extension batches:")
+    for r in db.execute("SELECT * FROM extend_runs ORDER BY id DESC LIMIT 5"):
+        print(f"  #{r['id']} {r['started_at']} -> {r['finished_at'] or 'running/aborted'} "
+              f"pages={r['pages']}/{r['planned']} new_reviews={r['reviews_new']}"
+              + (" (stopped early)" if r["stopped_early"] else ""))
+    nxt = next_extend_at(cfg)
+    if nxt is not None:
+        print(f"  next batch due: {fmt_local(cfg, nxt)}")
     print("\nRecent failures:")
     for r in db.execute(
         """SELECT title, year, status, error FROM library
@@ -615,7 +724,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="daemon",
-                        choices=["daemon", "run-once", "sync", "status", "export", "api"])
+                        choices=["daemon", "run-once", "extend", "sync", "status", "export", "api"])
     args = parser.parse_args()
     # As PID 1 in a container, SIGTERM is ignored unless handled.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -629,6 +738,8 @@ def main() -> int:
         signal.pause()
     elif args.command == "run-once":
         run_once(cfg)
+    elif args.command == "extend":
+        extend_once(cfg)
     elif args.command == "sync":
         store = lb.Store(cfg.data_dir)
         init_schema(store)

@@ -56,7 +56,8 @@ weekly runs only handle new and due movies.
 
 ```bash
 docker exec letterboxd-collector python service.py status    # progress summary
-docker exec letterboxd-collector python service.py run-once  # run now (refused if one is already running)
+docker exec letterboxd-collector python service.py run-once  # run the weekly check now (refused if one is already running)
+docker exec letterboxd-collector python service.py extend    # run one review-extension batch now
 docker exec letterboxd-collector python service.py export    # rewrite the CSV files now
 curl http://localhost:8098/status                            # same progress, as JSON
 ```
@@ -86,7 +87,7 @@ blocks it unless you allow your local subnet there.
 | Endpoint | Returns |
 |---|---|
 | `GET /health` | `{"ok": true, "schema_version": 2}` |
-| `GET /status` | collection progress: movies per status, reviews stored, last runs |
+| `GET /status` | collection progress: movies per status, reviews stored, last runs, review pages per movie (`review_pages`), recent extension batches (`extension_runs`) |
 | `GET /movies/{jellyfin_id}` | one movie |
 | `GET /movies/tmdb/{tmdb_id}` | one movie by TMDb id |
 | `GET /movies/imdb/{imdb_id}` | one movie by IMDb id (`tt…`) |
@@ -206,7 +207,10 @@ existing ones are never renamed or removed without increasing
 
 ## How collection works
 
-Each run:
+There are two schedules: the **weekly check** keeps the library in sync, and a
+separate, more frequent **review extension** slowly collects more reviews.
+
+Each weekly check:
 
 1. Reads all movies from Jellyfin (title, year, TMDb/IMDb ids, date added).
 2. Processes them in this order:
@@ -216,11 +220,16 @@ Each run:
      `REVIEWS_REFRESH_DAYS` get page 1 again, and new reviews are added.
    - **Rating refresh**: movies whose rating is older than
      `RATINGS_REFRESH_DAYS`.
-3. **Extends reviews gradually**: up to `EXTEND_PAGES_PER_RUN` movies get one
-   more page of 12 most-liked reviews, fewest pages first, until each has
-   `REVIEW_PAGES_MAX` pages. A short page means Letterboxd has no more reviews
-   for that movie, and it is marked complete.
-4. Rewrites the CSV exports.
+3. Rewrites the CSV exports.
+
+**Review extension** (every `EXTEND_EVERY_HOURS`, default 6 hours): up to
+`EXTEND_PAGES_PER_RUN` movies (default 100) get one more page of 12 most-liked
+reviews, fewest pages first, until each has `REVIEW_PAGES_MAX` pages. A short
+page means Letterboxd has no more reviews for that movie, and it is marked
+complete. If Cloudflare blocks five pages in a row, the batch stops early and
+the next one tries again later. Batches never overlap with the weekly check.
+With `EXTEND_EVERY_HOURS=0` the extension runs as the last step of the weekly
+check instead.
 
 **When it runs:** every `SCHEDULE_DAY` at `SCHEDULE_TIME` (in `TZ`). If
 `RUN_ON_START` is on, it also runs when the container starts and no run has
@@ -277,7 +286,8 @@ one with its default and a short explanation. The main ones:
 | `RETRY_FAILED_DAYS` | `6` | retry failed movies after |
 | `REVIEW_PAGES` | `1` | pages (12 reviews each) for a new movie |
 | `REVIEW_PAGES_MAX` | `5` | gradual extension stops at this many pages |
-| `EXTEND_PAGES_PER_RUN` | `500` | extra pages per run (`0` = off) |
+| `EXTEND_PAGES_PER_RUN` | `100` | extra review pages per extension batch (`0` = off) |
+| `EXTEND_EVERY_HOURS` | `6` | hours between extension batches (`0` = part of the weekly check) |
 | `MAX_FILMS_PER_RUN` | `0` | cap on movies per run (`0` = no cap) |
 | `REQUEST_DELAY` | `3` | seconds between requests |
 | `API_HOST_PORT` | `8098` | host port of the API |

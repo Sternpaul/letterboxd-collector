@@ -257,13 +257,29 @@ class Api:
         runs = [dict(r) for r in db.execute(
             "SELECT id, started_at, finished_at, library_size, new_movies, processed, ok, "
             "failed, reviews_new FROM runs ORDER BY id DESC LIMIT 5")]
+        try:
+            extension_runs = [
+                {**dict(r), "stopped_early": bool(r["stopped_early"])}
+                for r in db.execute(
+                    "SELECT id, started_at, finished_at, planned, pages, reviews_new, "
+                    "stopped_early FROM extend_runs ORDER BY id DESC LIMIT 5")
+            ]
+        except sqlite3.OperationalError:  # database from before extension batches
+            extension_runs = []
+        review_pages = {
+            str(r[0]): r[1] for r in db.execute(
+                "SELECT COALESCE(review_pages,0), COUNT(DISTINCT film_slug) FROM library "
+                "WHERE in_library=1 AND film_slug IS NOT NULL GROUP BY 1 ORDER BY 1")
+        }
         return {
             "library": counts,
             "reviews_stored": db.execute("SELECT COUNT(*) FROM reviews").fetchone()[0],
             "movies_with_rating": db.execute(
                 "SELECT COUNT(*) FROM v_movies WHERE rating_avg IS NOT NULL AND in_library=1"
             ).fetchone()[0],
+            "review_pages": review_pages,
             "runs": runs,
+            "extension_runs": extension_runs,
         }
 
 

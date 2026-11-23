@@ -9,7 +9,7 @@ library, and serves them read-only. Jellyfin is only read, never written.
   SQLite storage, one-shot CLI. `process_film()` handles one movie and
   `fetch_review_page()` adds one extra review page.
 - `service.py`: Jellyfin sync, work queue, weekly scheduler, CSV export,
-  views/schema (`init_schema`, `create_views`). This is the Docker entrypoint.
+  review-extension scheduler, views/schema (`init_schema`, `create_views`). This is the Docker entrypoint.
 - `api.py`: read-only JSON API (stdlib `http.server`), started by `service.py`.
 - `.env.example`: every setting with its default.
 - `.github/workflows/image.yaml`: builds and pushes the multi-arch image
