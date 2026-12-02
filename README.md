@@ -278,6 +278,7 @@ one with its default and a short explanation. The main ones:
 | `JELLYFIN_API_KEY` | – | **required**, Jellyfin Dashboard → API Keys |
 | `JELLYFIN_URL` | `http://host.docker.internal:8096` | Jellyfin base URL |
 | `LBXD_FLARESOLVERR_URL` | `http://host.docker.internal:8191/v1` | FlareSolverr API; empty = don't use it |
+| `LBXD_FLARESOLVERR_RECYCLE` | `40` | Requests per FlareSolverr browser session before it is replaced with a fresh one (bounds Chromium memory; `0` = never) |
 | `SCHEDULE_DAY` / `SCHEDULE_TIME` | `sun` / `03:00` | weekly run |
 | `TZ` | `UTC` | time zone for the schedule |
 | `RUN_ON_START` | `true` | run on start if no run finished in 7 days |

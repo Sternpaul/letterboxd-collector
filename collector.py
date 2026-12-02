@@ -57,6 +57,10 @@ EXPORT_FILM_JSON = os.environ.get("LBXD_EXPORT_FILM_JSON", "0").strip().lower() 
 FLARESOLVERR_URL = os.environ.get("LBXD_FLARESOLVERR_URL", "").strip().rstrip("/")
 FLARESOLVERR_SESSION = os.environ.get("LBXD_FLARESOLVERR_SESSION", "lbxd").strip()
 FLARESOLVERR_TIMEOUT = int(os.environ.get("LBXD_FLARESOLVERR_TIMEOUT", "60000"))
+# Requests per FlareSolverr browser session before it is replaced with a fresh
+# one. A long-lived Chromium keeps growing and can get OOM-killed mid-run.
+# 0 disables recycling.
+FLARESOLVERR_RECYCLE = int(os.environ.get("LBXD_FLARESOLVERR_RECYCLE", "40"))
 DIRECT_COOLDOWN = int(os.environ.get("LBXD_DIRECT_COOLDOWN", "900"))  # seconds
 
 
@@ -403,6 +407,7 @@ class Fetcher:
             headers["Cookie"] = COOKIE_HEADER
         self.session.headers.update(headers)
         self._last_request = 0.0
+        self._flare_requests = 0  # requests on the current FlareSolverr session
         self.backends_used: dict[str, int] = {}
         # Per URL category ("page", "reviews", "csi"): monotonic time until
         # which the direct route is skipped after a Cloudflare block.
@@ -414,6 +419,7 @@ class Fetcher:
         so no browser sits idle between weekly runs."""
         if not (FLARESOLVERR_URL and FLARESOLVERR_SESSION):
             return
+        self._flare_requests = 0
         try:
             requests.post(FLARESOLVERR_URL, json={
                 "cmd": "sessions.destroy", "session": FLARESOLVERR_SESSION}, timeout=30)
@@ -455,13 +461,23 @@ class Fetcher:
                 "maxTimeout": FLARESOLVERR_TIMEOUT,
             }
             if FLARESOLVERR_SESSION:
+                if FLARESOLVERR_RECYCLE and self._flare_requests >= FLARESOLVERR_RECYCLE:
+                    self.close_flaresolverr_session()  # fresh browser, bounded memory
                 payload["session"] = FLARESOLVERR_SESSION
-            api = requests.post(
-                FLARESOLVERR_URL, json=payload,
-                timeout=FLARESOLVERR_TIMEOUT / 1000 + 30,
-            )
-            api.raise_for_status()
-            data = api.json()
+                self._flare_requests += 1
+            try:
+                api = requests.post(
+                    FLARESOLVERR_URL, json=payload,
+                    timeout=FLARESOLVERR_TIMEOUT / 1000 + 30,
+                )
+                api.raise_for_status()
+                data = api.json()
+            except (requests.RequestException, ValueError):
+                # FlareSolverr answers HTTP 500 when the browser tab died (e.g.
+                # OOM kill), which used to skip the cleanup below and leave
+                # the dead session in place for the rest of the run.
+                self.close_flaresolverr_session()
+                raise
             if data.get("status") != "ok":
                 # A broken session (e.g. crashed Chromium) is replaced on the next try.
                 self.close_flaresolverr_session()
